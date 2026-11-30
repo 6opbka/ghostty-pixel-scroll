@@ -656,6 +656,10 @@ pub const Surface = extern struct {
         /// True when we have a precision scroll in progress
         precision_scroll: bool = false,
 
+        /// Kinetic (momentum) touchpad scrolling state. Velocity is in raw
+        /// GTK scroll units per second (before scaling).
+        kinetic: Kinetic = .{},
+
         /// True when the child has exited.
         child_exited: bool = false,
 
@@ -1894,6 +1898,8 @@ pub const Surface = extern struct {
             priv.progress_bar_timer = null;
         }
 
+        self.cancelKinetic();
+
         if (priv.idle_rechild) |v| {
             if (glib.Source.remove(v) == 0) {
                 log.warn("unable to remove idle source", .{});
@@ -2679,6 +2685,7 @@ pub const Surface = extern struct {
         gtk_mods: gdk.ModifierType,
         self: *Self,
     ) callconv(.c) c_int {
+        self.cancelKinetic();
         return @intFromBool(self.keyEvent(
             .press,
             ec_key,
@@ -2748,6 +2755,9 @@ pub const Surface = extern struct {
         self: *Self,
     ) callconv(.c) void {
         const event = gesture.as(gtk.EventController).getCurrentEvent() orelse return;
+
+        // Clicking stops any momentum scroll in progress.
+        self.cancelKinetic();
 
         // Bell stops ringing if any mouse button is pressed.
         self.setBellRinging(false);
@@ -2924,6 +2934,7 @@ pub const Surface = extern struct {
         _: *gtk.EventControllerScroll,
         self: *Self,
     ) callconv(.c) void {
+        self.stopKinetic();
         self.private().precision_scroll = true;
     }
 
@@ -2931,13 +2942,22 @@ pub const Surface = extern struct {
         _: *gtk.EventControllerScroll,
         self: *Self,
     ) callconv(.c) void {
-        self.private().precision_scroll = false;
+        const priv = self.private();
+        priv.precision_scroll = false;
 
-        // Notify the core surface that precision scroll ended so it can
-        // inject kinetic momentum velocity into the renderer.
-        if (self.private().core_surface) |surface| {
+        // This backend reports gesture ends (e.g. Wayland), so we don't
+        // need to guess finger lift from event gaps.
+        priv.kinetic.backend_reports_end = true;
+        if (priv.kinetic.lift_timer) |t| {
+            _ = glib.Source.remove(t);
+            priv.kinetic.lift_timer = null;
+        }
+
+        if (priv.core_surface) |surface| {
             surface.scrollEndCallback();
         }
+
+        self.startKinetic();
     }
 
     fn ecMouseScroll(
@@ -2947,7 +2967,11 @@ pub const Surface = extern struct {
         self: *Self,
     ) callconv(.c) c_int {
         const priv = self.private();
-        const surface = priv.core_surface orelse return 0;
+        if (priv.core_surface == null) return 0;
+
+        // Any real scroll input cancels momentum in progress (e.g. fingers
+        // touching the touchpad again).
+        self.stopKinetic();
 
         // Detect input source directly from the device. This is more reliable
         // than scroll-begin/scroll-end signals which may not fire on all
@@ -2958,6 +2982,15 @@ pub const Surface = extern struct {
         else
             false;
         const precision = priv.precision_scroll or is_touchpad;
+
+        if (precision) self.trackKinetic(x, y);
+
+        return @intFromBool(self.sendScroll(x, y, precision));
+    }
+
+    /// Send a scroll delta (in raw GTK units) to the core surface.
+    fn sendScroll(self: *Self, x: f64, y: f64, precision: bool) bool {
+        const surface = self.private().core_surface orelse return false;
 
         // Multiply precision scrolls by 10 to get a better response from
         // touchpad scrolling. GTK reports touchpad deltas as small fractions
@@ -2978,10 +3011,166 @@ pub const Surface = extern struct {
             scroll_mods,
         ) catch |err| {
             log.warn("error in scroll callback err={}", .{err});
-            return 0;
+            return false;
         };
 
-        return 1;
+        return true;
+    }
+
+    // ---------------------------------------------------------------
+    // Kinetic (momentum) touchpad scrolling
+    //
+    // On Wayland GTK tells us when the fingers leave the touchpad via
+    // scroll-end. On X11 it never does, so we treat a short gap in touchpad
+    // events while moving fast as a finger lift. Momentum is replayed
+    // through the normal scroll path, so scrollback bounds, mouse reporting
+    // and alternate-scroll all behave exactly like real input.
+
+    const Kinetic = struct {
+        vx: f64 = 0,
+        vy: f64 = 0,
+        last_event: ?std.time.Instant = null,
+        last_tick: ?std.time.Instant = null,
+        lift_timer: ?c_uint = null,
+        tick_timer: ?c_uint = null,
+        backend_reports_end: bool = false,
+
+        /// Gap without touchpad events treated as finger lift (X11).
+        const lift_gap_ms = 45;
+        /// Momentum animation interval.
+        const tick_ms = 6;
+        /// Exponential decay time constant in seconds (higher = longer glide).
+        const tau_s = 0.35;
+        /// Minimum speed (raw units/s) to start coasting.
+        const start_speed = 12.0;
+        /// Speed (raw units/s) at which coasting stops.
+        const stop_speed = 1.5;
+        /// Speed cap (raw units/s).
+        const max_speed = 900.0;
+        /// Ignore velocity samples spanning longer than this (paused fingers).
+        const max_sample_gap_s = 0.08;
+    };
+
+    fn trackKinetic(self: *Self, x: f64, y: f64) void {
+        const k = &self.private().kinetic;
+        const now = std.time.Instant.now() catch return;
+
+        if (k.last_event) |last| {
+            const dt: f64 = @as(f64, @floatFromInt(now.since(last))) / std.time.ns_per_s;
+            if (dt > Kinetic.max_sample_gap_s) {
+                // Fingers paused; start fresh.
+                k.vx = 0;
+                k.vy = 0;
+            } else if (dt > 0.0005) {
+                // EMA weighted towards recent samples.
+                const a = 0.4;
+                k.vx = k.vx * (1 - a) + (x / dt) * a;
+                k.vy = k.vy * (1 - a) + (y / dt) * a;
+            }
+        } else {
+            k.vx = 0;
+            k.vy = 0;
+        }
+        k.last_event = now;
+
+        if (!k.backend_reports_end) {
+            if (k.lift_timer) |t| _ = glib.Source.remove(t);
+            k.lift_timer = glib.timeoutAdd(Kinetic.lift_gap_ms, kineticLiftTimer, self);
+        }
+    }
+
+    fn kineticLiftTimer(ud: ?*anyopaque) callconv(.c) c_int {
+        const self: *Self = @ptrCast(@alignCast(ud.?));
+        self.private().kinetic.lift_timer = null;
+        self.startKinetic();
+        return @intFromBool(glib.SOURCE_REMOVE);
+    }
+
+    fn startKinetic(self: *Self) void {
+        const k = &self.private().kinetic;
+        const last = k.last_event;
+        k.last_event = null;
+
+        const now = std.time.Instant.now() catch return;
+        // If the last real event is stale the fingers were resting; no glide.
+        if (last) |l| {
+            const gap: f64 = @as(f64, @floatFromInt(now.since(l))) / std.time.ns_per_s;
+            if (gap > Kinetic.max_sample_gap_s) return;
+        } else return;
+
+        const speed = @sqrt(k.vx * k.vx + k.vy * k.vy);
+        if (speed < Kinetic.start_speed) {
+            k.vx = 0;
+            k.vy = 0;
+            return;
+        }
+        if (speed > Kinetic.max_speed) {
+            const s = Kinetic.max_speed / speed;
+            k.vx *= s;
+            k.vy *= s;
+        }
+
+        if (k.tick_timer) |t| _ = glib.Source.remove(t);
+        k.last_tick = now;
+        k.tick_timer = glib.timeoutAdd(Kinetic.tick_ms, kineticTick, self);
+    }
+
+    fn kineticTick(ud: ?*anyopaque) callconv(.c) c_int {
+        const self: *Self = @ptrCast(@alignCast(ud.?));
+        const k = &self.private().kinetic;
+
+        const now = std.time.Instant.now() catch {
+            k.tick_timer = null;
+            return @intFromBool(glib.SOURCE_REMOVE);
+        };
+        const dt: f64 = if (k.last_tick) |l|
+            @min(@as(f64, @floatFromInt(now.since(l))) / std.time.ns_per_s, 0.05)
+        else
+            0;
+        k.last_tick = now;
+
+        // Integrate exponential decay exactly over dt:
+        // distance = v * tau * (1 - e^(-dt/tau)), v' = v * e^(-dt/tau)
+        const decay = @exp(-dt / Kinetic.tau_s);
+        const dx = k.vx * Kinetic.tau_s * (1 - decay);
+        const dy = k.vy * Kinetic.tau_s * (1 - decay);
+        k.vx *= decay;
+        k.vy *= decay;
+
+        if (dx != 0 or dy != 0) _ = self.sendScroll(dx, dy, true);
+
+        if (@sqrt(k.vx * k.vx + k.vy * k.vy) < Kinetic.stop_speed) {
+            k.vx = 0;
+            k.vy = 0;
+            k.tick_timer = null;
+            return @intFromBool(glib.SOURCE_REMOVE);
+        }
+        return @intFromBool(glib.SOURCE_CONTINUE);
+    }
+
+    /// Cancel any momentum in progress and pending lift detection.
+    fn stopKinetic(self: *Self) void {
+        const k = &self.private().kinetic;
+        if (k.tick_timer) |t| {
+            _ = glib.Source.remove(t);
+            k.tick_timer = null;
+            // Momentum was running: the next touch starts a new gesture.
+            k.last_event = null;
+            k.vx = 0;
+            k.vy = 0;
+        }
+    }
+
+    fn cancelKinetic(self: *Self) void {
+        self.stopKinetic();
+        const k = &self.private().kinetic;
+        if (k.lift_timer) |t| {
+            _ = glib.Source.remove(t);
+            k.lift_timer = null;
+        }
+        k.last_event = null;
+        k.vx = 0;
+        k.vy = 0;
     }
 
     fn imPreeditStart(

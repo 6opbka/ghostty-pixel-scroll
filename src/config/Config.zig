@@ -982,6 +982,21 @@ palette: Palette = .{},
 /// Only takes effect when scroll-animation-duration > 0.
 @"scroll-animation-bounciness": f32 = 0.0,
 
+/// Kinetic (momentum) scrolling for touchpads: after a quick swipe the
+/// content keeps gliding and slows down after the fingers are lifted.
+/// Touching the touchpad, pressing a key or clicking stops the glide.
+@"kinetic-scroll": bool = true,
+
+/// How long the kinetic glide takes to slow down, in seconds. This is the
+/// decay time constant: higher values glide further. Default: 0.25.
+@"kinetic-scroll-duration": f32 = 0.25,
+
+/// X11 only: how long (in seconds) touchpad scroll events must stop before
+/// the fingers count as lifted. X11 does not report finger lift, so this is
+/// a guess. Raise it if glides start while your fingers are still on the
+/// touchpad. Wayland reports lift directly and ignores this. Default: 0.06.
+@"kinetic-scroll-lift-delay": f32 = 0.06,
+
 /// Enable Neovim GUI mode. Ghostty becomes a native Neovim GUI client
 /// (like Neovide) instead of a terminal emulator.
 ///
